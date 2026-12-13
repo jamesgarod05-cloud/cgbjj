@@ -216,7 +216,7 @@ jobs:
               }
 
               androidResources {
-                  noCompress += listOf("mp3", "wav", "ogg", "m4a")
+                  noCompress 'mp3', 'wav', 'ogg', 'm4a'
               }
 
               compileOptions {
