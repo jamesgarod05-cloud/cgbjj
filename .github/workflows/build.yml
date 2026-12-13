@@ -1,0 +1,319 @@
+name: Build Omnitrix APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Create images & sounds folders if missing
+        run: |
+          CHANGED=0
+          if [ ! -d "images" ]; then
+            mkdir -p images
+            echo "Загрузите сюда картинки пришельцев (.jpg, .png, .webp)" > images/README.txt
+            CHANGED=1
+          fi
+          if [ ! -d "sounds" ]; then
+            mkdir -p sounds
+            cat << 'EOF' > sounds/README.txt
+          Загрузите сюда MP3-звуки с точными названиями:
+          - click.mp3      (звук вращения коронки / листания)
+          - transform.mp3  (звук трансформации при нажатии)
+          - timeout.mp3    (звук разрядки при долгом нажатии)
+          EOF
+            CHANGED=1
+          fi
+
+          if [ "$CHANGED" -eq 1 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add images sounds
+            git commit -m "Созданы папки images и sounds для Омнитрикса"
+            git push
+          fi
+
+      - name: Generate Android project & copy assets
+        run: |
+          mkdir -p app/src/main/java/com/omnitrix/app
+          mkdir -p app/src/main/assets/images
+          mkdir -p app/src/main/assets/sounds
+
+          # Копируем картинки и звуки (игнорируя README.txt)
+          find images -maxdepth 1 -type f ! -name "*.txt" -exec cp {} app/src/main/assets/images/ \;
+          find sounds -maxdepth 1 -type f ! -name "*.txt" -exec cp {} app/src/main/assets/sounds/ \;
+
+          cat << 'EOF' > settings.gradle
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "Omnitrix"
+          include(":app")
+          EOF
+
+          cat << 'EOF' > build.gradle
+          plugins {
+              id 'com.android.application' version '8.2.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
+          }
+          EOF
+
+          cat << 'EOF' > app/build.gradle
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+
+          android {
+              namespace 'com.omnitrix.app'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.omnitrix.app"
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.VIBRATE" />
+              <application
+                  android:label="Omnitrix"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/omnitrix/app/MainActivity.kt
+          package com.omnitrix.app
+
+          import android.app.Activity
+          import android.content.Context
+          import android.graphics.BitmapFactory
+          import android.graphics.Color
+          import android.media.AudioManager
+          import android.media.MediaPlayer
+          import android.media.ToneGenerator
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.VibrationEffect
+          import android.os.Vibrator
+          import android.view.GestureDetector
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.widget.FrameLayout
+          import android.widget.ImageView
+          import android.widget.TextView
+          import kotlin.math.abs
+
+          class MainActivity : Activity() {
+
+              private var alienFiles: List<String> = emptyList()
+              private var currentIndex = 0
+              private var isBusy = false
+
+              private lateinit var alienImage: ImageView
+              private lateinit var flashOverlay: View
+              private lateinit var gestureDetector: GestureDetector
+              private lateinit var vibrator: Vibrator
+              private val toneGen = ToneGenerator(AudioManager.STREAM_MUSIC, 90)
+              private val handler = Handler(Looper.getMainLooper())
+              private var mediaPlayer: MediaPlayer? = null
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  vibrator = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+
+                  alienFiles = (assets.list("images") ?: emptyArray())
+                      .filter { it.endsWith(".jpg", true) || it.endsWith(".jpeg", true) || it.endsWith(".png", true) || it.endsWith(".webp", true) }
+                      .sorted()
+
+                  val rootLayout = FrameLayout(this).apply {
+                      setBackgroundColor(Color.BLACK)
+                  }
+
+                  alienImage = ImageView(this).apply {
+                      scaleType = ImageView.ScaleType.FIT_CENTER
+                      layoutParams = FrameLayout.LayoutParams(
+                          FrameLayout.LayoutParams.MATCH_PARENT,
+                          FrameLayout.LayoutParams.MATCH_PARENT,
+                          Gravity.CENTER
+                      )
+                  }
+
+                  flashOverlay = View(this).apply {
+                      alpha = 0f
+                      layoutParams = FrameLayout.LayoutParams(
+                          FrameLayout.LayoutParams.MATCH_PARENT,
+                          FrameLayout.LayoutParams.MATCH_PARENT
+                      )
+                  }
+
+                  rootLayout.addView(alienImage)
+
+                  if (alienFiles.isEmpty()) {
+                      val emptyText = TextView(this).apply {
+                          text = "Добавь фото в папку images/"
+                          setTextColor(Color.parseColor("#76FF03"))
+                          gravity = Gravity.CENTER
+                          textSize = 18f
+                      }
+                      rootLayout.addView(emptyText)
+                  } else {
+                      showCurrentAlien()
+                  }
+
+                  rootLayout.addView(flashOverlay)
+                  setContentView(rootLayout)
+
+                  gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+                      override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                          triggerFlash("#76FF03", "transform.mp3", ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 350)
+                          return true
+                      }
+
+                      override fun onLongPress(e: MotionEvent) {
+                          triggerFlash("#FF1744", "timeout.mp3", ToneGenerator.TONE_SUP_ERROR, 500)
+                      }
+
+                      override fun onFling(e1: MotionEvent?, e2: MotionEvent, vX: Float, vY: Float): Boolean {
+                          val diffX = e2.x - (e1?.x ?: 0f)
+                          if (abs(diffX) > 60) {
+                              if (diffX > 0) nextAlien(-1) else nextAlien(1)
+                              return true
+                          }
+                          return false
+                      }
+                  })
+              }
+
+              override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+                  if (event.action == MotionEvent.ACTION_SCROLL) {
+                      val delta = event.getAxisValue(MotionEvent.AXIS_SCROLL)
+                      if (delta > 0) nextAlien(1) else if (delta < 0) nextAlien(-1)
+                      return true
+                  }
+                  return super.onGenericMotionEvent(event)
+              }
+
+              override fun onTouchEvent(event: MotionEvent): Boolean {
+                  return gestureDetector.onTouchEvent(event) || super.onTouchEvent(event)
+              }
+
+              private fun showCurrentAlien() {
+                  if (alienFiles.isEmpty()) return
+                  assets.open("images/${alienFiles[currentIndex]}").use { stream ->
+                      alienImage.setImageBitmap(BitmapFactory.decodeStream(stream))
+                  }
+              }
+
+              private fun nextAlien(step: Int) {
+                  if (isBusy || alienFiles.isEmpty()) return
+                  currentIndex = (currentIndex + step + alienFiles.size) % alienFiles.size
+                  showCurrentAlien()
+                  vibrate(25)
+                  playSound("click.mp3", ToneGenerator.TONE_PROP_BEEP, 40)
+              }
+
+              private fun triggerFlash(colorHex: String, soundFile: String, fallbackTone: Int, vibMs: Long) {
+                  if (isBusy) return
+                  isBusy = true
+                  vibrate(vibMs)
+                  playSound(soundFile, fallbackTone, 400)
+
+                  flashOverlay.setBackgroundColor(Color.parseColor(colorHex))
+                  flashOverlay.alpha = 1f
+                  flashOverlay.animate().alpha(0f).setDuration(1200).start()
+                  handler.postDelayed({ isBusy = false }, 1400)
+              }
+
+              private fun playSound(fileName: String, fallbackTone: Int, durationMs: Int) {
+                  try {
+                      val afd = assets.openFd("sounds/$fileName")
+                      mediaPlayer?.release()
+                      mediaPlayer = MediaPlayer().apply {
+                          setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+                          afd.close()
+                          prepare()
+                          start()
+                      }
+                  } catch (_: Exception) {
+                      toneGen.startTone(fallbackTone, durationMs)
+                  }
+              }
+
+              private fun vibrate(ms: Long) {
+                  vibrator.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  mediaPlayer?.release()
+                  toneGen.release()
+              }
+          }
+          EOF
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.5'
+
+      - name: Build Debug APK
+        run: gradle assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Omnitrix-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
